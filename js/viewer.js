@@ -25,10 +25,10 @@ function initWebGL(canvas) {
     precision mediump float; varying vec3 vNorm; uniform vec3 uColor;
     void main(){
       vec3 n = normalize(vNorm);
-      float d1 = max(dot(n, normalize(vec3(0.55, 0.75, 0.85))), 0.0);
-      float d2 = max(dot(n, normalize(vec3(-0.6, -0.4, 0.3))), 0.0) * 0.45;
+      float d1 = abs(dot(n, normalize(vec3(0.55, 0.75, 0.85))));
+      float d2 = abs(dot(n, normalize(vec3(-0.6, -0.4, 0.3)))) * 0.45;
       float hemi = 0.28 + 0.14 * n.z;
-      gl_FragColor = vec4(uColor * (hemi + d1 * 0.78 + d2 * 0.45), 1.0);
+      gl_FragColor = vec4(uColor * (hemi + d1 * 0.72 + d2 * 0.38), 1.0);
     }`));
   _gl.linkProgram(mp);
 

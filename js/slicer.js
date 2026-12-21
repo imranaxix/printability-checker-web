@@ -198,17 +198,28 @@ function analyzeComponent(comp, cfg, onStage) {
   const gz = Math.min(95, Math.max(4, Math.ceil(b.dz / layerStep) + 1));
 
   const grid = new Uint8Array(gx * gy * gz);
+  const ohGrid = new Uint8Array(gx * gy * gz);
   const supGrid = new Uint8Array(gx * gy * gz);
   const idx3 = (x, y, z) => (z * gy + y) * gx + x;
 
-  // Rasterize triangle bounding samples into the layer grid
+  // Rasterize triangle surface samples into `grid` and ONLY true downward-facing overhangs into `ohGrid`.
+  // Separating `ohGrid` prevents hollow-interior upward dome/forehead triangles from triggering false supports!
   for (let t = 0; t < nTris; t++) {
     const i = t * 9;
     const x0 = tris[i], y0 = tris[i+1], z0 = tris[i+2];
     const x1 = tris[i+3], y1 = tris[i+4], z1 = tris[i+5];
     const x2 = tris[i+6], y2 = tris[i+7], z2 = tris[i+8];
-    const e1 = Math.hypot(x1-x0, y1-y0, z1-z0);
-    const e2 = Math.hypot(x2-x0, y2-y0, z2-z0);
+
+    const ux = x1-x0, uy = y1-y0, uz = z1-z0;
+    const vx = x2-x0, vy = y2-y0, vz = z2-z0;
+    const cx = uy*vz - uz*vy, cy = uz*vx - ux*vz, cz = ux*vy - uy*vx;
+    const nLen = Math.hypot(cx, cy, cz);
+    const nrz = nLen > 1e-8 ? cz / nLen : 0;
+    const avgZ = (z0 + z1 + z2) / 3;
+    const isOverhang = nrz < -sinT && avgZ > Math.max(0.6, layerStep * 1.5);
+
+    const e1 = Math.hypot(ux, uy, uz);
+    const e2 = Math.hypot(vx, vy, vz);
     const nS = Math.min(6, Math.max(1, Math.ceil(Math.max(e1, e2) / cellXY)));
     for (let a = 0; a <= nS; a++) {
       const u = a / nS;
@@ -221,7 +232,9 @@ function analyzeComponent(comp, cfg, onStage) {
         const ix = Math.min(gx - 1, Math.max(0, Math.floor(px / cellXY)));
         const iy = Math.min(gy - 1, Math.max(0, Math.floor(py / cellXY)));
         const iz = Math.min(gz - 1, Math.max(0, Math.floor(pz / layerStep)));
-        grid[idx3(ix, iy, iz)] = 1;
+        const k = idx3(ix, iy, iz);
+        grid[k] = 1;
+        if (isOverhang) ohGrid[k] = 1;
       }
     }
   }
@@ -229,16 +242,29 @@ function analyzeComponent(comp, cfg, onStage) {
   // Allowed lateral overhang reach per layer step
   const reach = Math.max(1, Math.ceil((layerStep * Math.tan(cfg.supportAngle * Math.PI / 180)) / cellXY));
   let supportCells = 0;
-  let floatingCells = 0;
+  let overhangHits = 0;
   const supSegs = [];
 
-  // Bottom-to-top support detection (drops orange support column to plate or lower surface)
+  // Only inspect true downward-facing overhang cells (`ohGrid`) above the build plate.
+  // If a cell has no model surface below it within `reach`, drop a vertical orange support column.
   for (let z = 2; z < gz; z++) {
     for (let y = 0; y < gy; y++) {
       for (let x = 0; x < gx; x++) {
         const cur = idx3(x, y, z);
-        if (!grid[cur]) continue;
-        // Check if supported by any model cell within `reach` on layer z-1 or z-2
+        if (!ohGrid[cur]) continue;
+        // Require a local overhang cluster (ignore isolated 1-cell micro-bevel noise)
+        let neighborOh = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          const yy = y + dy;
+          if (yy < 0 || yy >= gy) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            const xx = x + dx;
+            if (xx < 0 || xx >= gx) continue;
+            if (ohGrid[idx3(xx, yy, z)]) neighborOh++;
+          }
+        }
+        if (neighborOh < 3) continue;
+
         let ok = false;
         const zLo = Math.max(0, z - 2);
         for (let zz = z - 1; zz >= zLo && !ok; zz--) {
@@ -253,8 +279,7 @@ function analyzeComponent(comp, cfg, onStage) {
           }
         }
         if (!ok) {
-          floatingCells++;
-          // Drop support column straight down until hitting build plate or model
+          overhangHits++;
           let zBot = z - 1;
           while (zBot >= 0 && !grid[idx3(x, y, zBot)]) {
             supGrid[idx3(x, y, zBot)] = 1;
@@ -316,9 +341,9 @@ function analyzeComponent(comp, cfg, onStage) {
   // Rough volumetric print-rate estimate (~6 mm³/s effective average)
   const estPrintTimeSec = Math.max(120, (effVolMm3 + supVolMm3) / 6.0);
 
-  // Pack decimated WebGL buffers (positions + flat normals)
+  // Pack full-resolution WebGL buffers up to 350k triangles (zero Swiss-cheese holes!)
   if (onStage) onStage('Preparing 3D WebGL preview…', 0.90);
-  const maxWebTris = 24000;
+  const maxWebTris = 350000;
   const wStep = Math.max(1, Math.floor(nTris / maxWebTris));
   const outCount = Math.ceil(nTris / wStep);
   const posArr = new Float32Array(outCount * 9);
@@ -343,7 +368,7 @@ function analyzeComponent(comp, cfg, onStage) {
     p += 9;
   }
 
-  const supportDetected = floatingCells >= 6 || supWeightG >= 0.08;
+  const supportDetected = overhangHits >= 6 && supWeightG >= 0.05;
 
   return {
     displayName: comp.displayName,
@@ -354,7 +379,7 @@ function analyzeComponent(comp, cfg, onStage) {
     layerCount: Math.ceil(b.dz / cfg.layerHeight),
     filamentLengthM: Math.round(filLengthM * 100) / 100,
     filamentWeightG: Math.round(filWeightG * 10) / 10,
-    supportCount: supportDetected ? floatingCells : 0,
+    supportCount: supportDetected ? overhangHits : 0,
     supportWeightG: supportDetected ? Math.round(supWeightG * 100) / 100 : 0,
     overhangAreaMm2: Math.round(overhangArea * 10) / 10,
     bedContactAreaMm2: Math.round(bedArea * 10) / 10,
